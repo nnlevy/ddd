@@ -30,3 +30,4 @@ Examples:
 
 - `[codex] add safe automerge workflow`
 - `[codex] tighten search snippet`
+- Rollout synced: 2026-02-17
