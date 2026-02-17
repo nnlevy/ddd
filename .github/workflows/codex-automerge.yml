@@ -1,59 +1,31 @@
-name: Codex Safe Automerge
+name: codex autopmerge
 
 on:
   pull_request_target:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-      - labeled
-
-permissions:
-  contents: write
-  pull-requests: write
-  checks: read
-  statuses: read
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 jobs:
   codex-automerge:
+    name: Enable or apply Codex auto-merge
     runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.draft == false &&
+      contains(github.event.pull_request.labels.*.name, 'automerge') &&
+      (github.event.sender.login == 'chatgpt-codex-connector' || startsWith(github.event.pull_request.head.ref, 'codex/'))
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      actions: read
     steps:
-      - name: Enforce Codex automerge safety policy
+      - name: Evaluate file changes and apply merge
         uses: actions/github-script@v7
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const pr = context.payload.pull_request;
-            const repo = context.payload.repository;
-
-            if (!pr) {
-              core.info('No pull_request payload in context.');
-              return;
-            }
-
-            const labels = Array.from(pr.labels || []).map((label) => label.name);
-            const hasAutomergeLabel = labels.includes('automerge');
-            const isNotDraft = pr.draft === false;
-            const isCodexAuthor = pr.user && pr.user.login === 'chatgpt-codex-connector';
-            const isCodexBranch = typeof pr.head?.ref === 'string' && pr.head.ref.startsWith('codex/');
-
-            if (!hasAutomergeLabel || !isNotDraft || !(isCodexAuthor || isCodexBranch)) {
-              core.info(`Skipping automerge. hasAutomergeLabel=${hasAutomergeLabel}, isNotDraft=${isNotDraft}, isCodexAuthor=${isCodexAuthor}, isCodexBranch=${isCodexBranch}`);
-              return;
-            }
-
-            let minimatchFn = null;
-            try {
-              const minimatch = require('minimatch');
-              minimatchFn = (path, pattern) => minimatch.minimatch(path, pattern, { dot: true });
-            } catch (error) {
-              core.warning(`minimatch not available: ${error.message}`);
-            }
-
-            const denyPatterns = [
-              '**/*.sql',
-              '**/.github/workflows/**',
+            const denylist = [
               '**/*wrangler*.{json,toml}',
+              '**/.github/workflows/**',
               '**/src/**/stripe*',
               '**/src/**/payments*',
               '**/src/**/auth*',
@@ -63,80 +35,78 @@ jobs:
               '**/redirect',
               '**/canonical',
               '**/migrations/**',
+              '**/*.sql',
             ];
 
-            const fallbackDeny = (path) => {
-              if (!path) return false;
-              return (
-                /(^|\/)\.github\/workflows\//.test(path) ||
-                /(^|\/)src\/(.+\/)?stripe[^/]*$/.test(path) ||
-                /(^|\/)src\/(.+\/)?payments[^/]*$/.test(path) ||
-                /(^|\/)src\/(.+\/)?auth[^/]*$/.test(path) ||
-                /(^|\/)src\/(.+\/)?sessions[^/]*$/.test(path) ||
-                /(^|\/)src\/(.+\/)?worker\/(.+\/)?env[^/]*$/.test(path) ||
-                /(^|\/)routing(\/|$)/.test(path) ||
-                /(^|\/)redirect(\/|$)/.test(path) ||
-                /(^|\/)canonical(\/|$)/.test(path) ||
-                /(^|\/)migrations(\/|$)/.test(path) ||
-                /wrangler[^/]*\.(json|toml)$/.test(path) ||
-                /\.sql$/.test(path)
-              );
-            };
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
 
-            const isDenied = (path) => {
-              if (minimatchFn) {
-                return denyPatterns.some((pattern) => minimatchFn(path, pattern));
-              }
-              return fallbackDeny(path);
-            };
+            function globToRegex(glob) {
+              let out = String(glob)
+                .replace(/[.+^${}()|[\]\]/g, '\\$&')
+                .replace(/\{([^}]+)\}/g, (_m, alts) => `(?:${alts.split(',').join('|')})`)
+                .replace(/\*\*/g, '.*')
+                .replace(/\*/g, '[^/]*')
+                .replace(/\?/g, '.');
+              return new RegExp(`^${out}$`);
+            }
+
+            function isDenied(path) {
+              return denylist.some((pattern) => globToRegex(pattern).test(path));
+            }
 
             const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: repo.owner.login,
-              repo: repo.name,
-              pull_number: pr.number,
+              owner,
+              repo,
+              pull_number,
               per_page: 100,
             });
 
-            const changedFiles = files.map((file) => file.filename || '');
-            const denyMatches = [...new Set(changedFiles.filter(isDenied))];
-            if (denyMatches.length > 0) {
-              core.info(`Denylist match. Not enabling automerge. Blocked files: ${denyMatches.join(', ')}`);
+            const denied = files.filter((f) => isDenied(f.filename));
+            if (denied.length) {
+              console.log(`Codex safe-merge skipped: denied file changes detected. files=${denied.map((f) => f.filename).join(', ')}`);
+              return;
+            }
+
+            let pr = await github.rest.pulls.get({ owner, repo, pull_number }).then((res) => res.data);
+
+            try {
+              await github.rest.pulls.enablePullRequestAutoMerge({
+                owner,
+                repo,
+                pull_number,
+                merge_method: 'squash',
+              });
+              console.log('Enabled GitHub PR auto-merge (squash).');
+              return;
+            } catch (err) {
+              const code = err.status || err.statusCode || 0;
+              console.log(`Auto-merge unavailable (${code}): ${err.message}`);
+
+              if (![422, 405, 403].includes(code)) {
+                throw err;
+              }
+            }
+
+            pr = await github.rest.pulls.get({ owner, repo, pull_number }).then((res) => res.data);
+            if (!pr.mergeable) {
+              console.log('PR is not mergeable, skipping fallback merge.');
+              return;
+            }
+            if (pr.mergeable_state !== 'clean') {
+              console.log(`Branch protections/check state not clean (${pr.mergeable_state}), skipping fallback merge.`);
               return;
             }
 
             try {
-              await github.graphql(
-                `mutation($pullRequestId: ID!) {
-                  enablePullRequestAutoMerge(input: {
-                    pullRequestId: $pullRequestId
-                    mergeMethod: SQUASH
-                    clientMutationId: "codex-automerge"
-                  }) { clientMutationId }
-                }`,
-                {
-                  pullRequestId: pr.node_id,
-                }
-              );
-              core.info('Enabled PR auto-merge (squash).');
-              return;
-            } catch (error) {
-              core.warning(`Auto-merge enable failed; attempting fallback merge path. ${error.message}`);
-            }
-
-            const current = await github.rest.pulls.get({
-              owner: repo.owner.login,
-              repo: repo.name,
-              pull_number: pr.number,
-            });
-
-            if (current.data.mergeable === true && current.data.mergeable_state === 'clean') {
-              const merged = await github.rest.pulls.merge({
-                owner: repo.owner.login,
-                repo: repo.name,
-                pull_number: pr.number,
+              await github.rest.pulls.merge({
+                owner,
+                repo,
+                pull_number,
                 merge_method: 'squash',
               });
-              core.info(`Fallback merge API result: merged=${merged.data.merged}, sha=${merged.data.sha || 'n/a'}`);
-            } else {
-              core.info(`Fallback merge skipped: mergeable=${current.data.mergeable}, state=${current.data.mergeable_state}`);
+              console.log('Fallback merge via API completed.');
+            } catch (err) {
+              const message = err.message || String(err);
+              console.log(`Fallback merge failed: ${message}`);
             }
